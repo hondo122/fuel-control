@@ -134,5 +134,10 @@ def daily():
   time.sleep(60)
 if __name__=="__main__":
  setup()
+ try:
+  result=requests.get("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"].strip()+"/getMe",timeout=10).json()
+  app.logger.warning("Telegram token check: %s", "valid for @"+str(result["result"]["username"]) if result.get("ok") else "rejected, code "+str(result.get("error_code")))
+ except Exception:
+  app.logger.warning("Telegram token check: unavailable")
  threading.Thread(target=daily,daemon=True).start()
  app.run(host="0.0.0.0",port=int(os.getenv("PORT","8080")),threaded=True)
