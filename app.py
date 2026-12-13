@@ -32,7 +32,9 @@ def auth():
  sig=p.pop("hash","")
  key=hmac.digest(b"WebAppData",os.environ["BOT_TOKEN"].encode(),"sha256")
  expected=hmac.new(key,"\n".join(k+"="+v for k,v in sorted(p.items())).encode(),hashlib.sha256).hexdigest()
- if not hmac.compare_digest(sig,expected) or not 0<=time.time()-int(p.get("auth_date","0"))<=86400: raise PermissionError("Откройте приложение заново через Telegram")
+ if not sig: raise PermissionError("Telegram не передал данные авторизации. Запустите приложение через кнопку меню бота.")
+ if not hmac.compare_digest(sig,expected): raise PermissionError("Подпись Telegram не совпадает. Проверьте BOT_TOKEN на сервере.")
+ if not -60<=time.time()-int(p.get("auth_date","0"))<=86400: raise PermissionError("Срок авторизации Telegram истёк. Закройте приложение и запустите через меню бота.")
  u=json.loads(p["user"]); uid=int(u["id"])
  if not access(uid): raise PermissionError("Нет доступа. Ваш Telegram ID: "+str(uid))
  return uid," ".join(filter(None,[u.get("first_name"),u.get("last_name")])) or str(uid)
@@ -107,11 +109,11 @@ def excel():
  start=request.args.get("start") or "0001-01-01"; end=request.args.get("end") or "9999-12-31"
  if end=="9999": end="9999-12-31"
  start=datetime.fromisoformat(start).date(); end=datetime.fromisoformat(end).date()
- w=Workbook(); s=w.active; s.title="Операции"; s.append(["Дата","Ёмкость","Топливо","Изменение, л","Сотрудник","Комментарий"])
+ w=Workbook(); sheet=w.active; sheet.title="Операции"; sheet.append(["Дата","Ёмкость","Топливо","Изменение, л","Сотрудник","Комментарий"])
  with db() as c:
   for o in c.execute("SELECT o.*,t.name,t.fuel FROM ops o JOIN tanks t ON t.id=o.tank WHERE (o.stamp AT TIME ZONE %s)::date BETWEEN %s AND %s AND t.station=%s ORDER BY o.id",(str(tz),start,end,s)):
-   s.append([o["stamp"].astimezone(tz).replace(tzinfo=None),o["name"],o["fuel"],o["delta"]/1000,o["person"],o["comment"]])
-   for cell in s[s.max_row]:
+   sheet.append([o["stamp"].astimezone(tz).replace(tzinfo=None),o["name"],o["fuel"],o["delta"]/1000,o["person"],o["comment"]])
+   for cell in sheet[sheet.max_row]:
     if isinstance(cell.value,str): cell.data_type="s"
  f=io.BytesIO(); w.save(f); f.seek(0)
  return send_file(f,download_name="fuel.xlsx",as_attachment=True)
