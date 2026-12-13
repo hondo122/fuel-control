@@ -1,0 +1,120 @@
+import os,time,json,hmac,hashlib,io,threading
+from urllib.parse import parse_qsl
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from decimal import Decimal
+import psycopg,requests
+from psycopg.rows import dict_row
+from flask import Flask,request,jsonify,send_file
+from openpyxl import Workbook
+app=Flask(__name__)
+tz=ZoneInfo(os.getenv("TZ_REPORT","Europe/Moscow"))
+def db(): return psycopg.connect(os.environ["DATABASE_URL"],row_factory=dict_row)
+def admin(): return int(os.environ["ADMIN_ID"])
+def setup():
+ with db() as c:
+  c.execute("CREATE TABLE IF NOT EXISTS tanks(id serial PRIMARY KEY,name text NOT NULL,fuel text NOT NULL,cap bigint NOT NULL,amount bigint NOT NULL)")
+  c.execute("CREATE TABLE IF NOT EXISTS users(id bigint PRIMARY KEY)")
+  c.execute("CREATE TABLE IF NOT EXISTS ops(id bigserial PRIMARY KEY,tank integer REFERENCES tanks(id),delta bigint NOT NULL,person text NOT NULL,stamp timestamptz DEFAULT now(),comment text NOT NULL)")
+  c.execute("CREATE TABLE IF NOT EXISTS reports(day date PRIMARY KEY)")
+def auth():
+ p=dict(parse_qsl(request.headers.get("X-Telegram-Init",""),keep_blank_values=True))
+ sig=p.pop("hash","")
+ key=hmac.digest(b"WebAppData",os.environ["BOT_TOKEN"].encode(),"sha256")
+ expected=hmac.new(key,"\n".join(k+"="+v for k,v in sorted(p.items())).encode(),hashlib.sha256).hexdigest()
+ if not hmac.compare_digest(sig,expected) or not 0<=time.time()-int(p.get("auth_date","0"))<=86400: raise PermissionError("Откройте приложение заново через Telegram")
+ u=json.loads(p["user"]); uid=int(u["id"])
+ with db() as c:
+  if uid!=admin() and not c.execute("SELECT id FROM users WHERE id=%s",(uid,)).fetchone(): raise PermissionError("Нет доступа. Ваш Telegram ID: "+str(uid))
+ return uid," ".join(filter(None,[u.get("first_name"),u.get("last_name")])) or str(uid)
+@app.errorhandler(PermissionError)
+def denied(e): return jsonify(detail=str(e)),403
+@app.errorhandler(ValueError)
+def bad(e): return jsonify(detail=str(e)),400
+@app.errorhandler(Exception)
+def fail(e):
+ app.logger.error("Request failed: %s",type(e).__name__)
+ return jsonify(detail="Ошибка сервера. Проверьте настройки Railway."),500
+def qty(v):
+ try:
+  n=Decimal(str(v))*1000
+  if not n.is_finite() or n!=n.to_integral_value() or not 0<=n<=10**12: raise ValueError()
+  return int(n)
+ except Exception: raise ValueError("Некорректное количество")
+def report(c,day):
+ rows=c.execute("""SELECT t.id,t.name,t.fuel,t.amount-COALESCE(SUM(o.delta) FILTER (WHERE (o.stamp AT TIME ZONE %s)::date >= %s),0) AS start,
+ COALESCE(SUM(o.delta) FILTER (WHERE (o.stamp AT TIME ZONE %s)::date=%s AND o.delta>0),0) AS inc,
+ -COALESCE(SUM(o.delta) FILTER (WHERE (o.stamp AT TIME ZONE %s)::date=%s AND o.delta<0),0) AS out,
+ t.amount-COALESCE(SUM(o.delta) FILTER (WHERE (o.stamp AT TIME ZONE %s)::date>%s),0) AS end FROM tanks t LEFT JOIN ops o ON o.tank=t.id GROUP BY t.id ORDER BY t.id""",(str(tz),day)*4).fetchall()
+ for r in rows:
+  for k in ("start","inc","out","end"): r[k]=int(r[k])
+ return rows
+@app.get("/")
+def home(): return send_file("index.html")
+@app.get("/api/state")
+def state():
+ uid,_=auth()
+ with db() as c:
+  tanks=c.execute("SELECT * FROM tanks ORDER BY id").fetchall()
+  ops=c.execute("SELECT o.*,t.name FROM ops o JOIN tanks t ON t.id=o.tank ORDER BY o.id DESC LIMIT 200").fetchall()
+  for o in ops: o["stamp"]=o["stamp"].astimezone(tz).isoformat()
+  return jsonify(tanks=tanks,ops=ops,report=report(c,datetime.now(tz).date()),admin=uid==admin())
+@app.post("/api/tanks")
+def tanks():
+ uid,_=auth()
+ if uid!=admin(): raise PermissionError("Только администратор")
+ j=request.json; cap=qty(j["cap"]); amount=qty(j["amount"]); name=str(j["name"]).strip(); fuel=str(j["fuel"]).strip()
+ if not name or not fuel or not cap or amount>cap: raise ValueError("Проверьте параметры ёмкости")
+ with db() as c: c.execute("INSERT INTO tanks(name,fuel,cap,amount) VALUES (%s,%s,%s,%s)",(name,fuel,cap,amount))
+ return jsonify(ok=True)
+@app.post("/api/users")
+def users():
+ uid,_=auth()
+ if uid!=admin(): raise PermissionError("Только администратор")
+ j=request.json; target=int(j["id"])
+ with db() as c:
+  if j.get("remove"): c.execute("DELETE FROM users WHERE id=%s",(target,))
+  else: c.execute("INSERT INTO users VALUES (%s) ON CONFLICT DO NOTHING",(target,))
+ return jsonify(ok=True)
+@app.post("/api/ops")
+def ops():
+ _,person=auth(); j=request.json; n=qty(j["qty"]); kind=int(j["kind"])
+ if not n or kind not in (-1,1): raise ValueError("Проверьте количество")
+ delta=n*kind
+ with db() as c:
+  t=c.execute("SELECT * FROM tanks WHERE id=%s FOR UPDATE",(int(j["tank"]),)).fetchone()
+  if not t or not 0<=t["amount"]+delta<=t["cap"]: raise ValueError("Недостаточно топлива или свободного места")
+  c.execute("UPDATE tanks SET amount=amount+%s WHERE id=%s",(delta,t["id"]))
+  c.execute("INSERT INTO ops(tank,delta,person,comment) VALUES (%s,%s,%s,%s)",(t["id"],delta,person,str(j.get("comment",""))[:2000]))
+ return jsonify(ok=True)
+@app.get("/api/excel")
+def excel():
+ auth()
+ start=request.args.get("start") or "0001-01-01"; end=request.args.get("end") or "9999-12-31"
+ if end=="9999": end="9999-12-31"
+ start=datetime.fromisoformat(start).date(); end=datetime.fromisoformat(end).date()
+ w=Workbook(); s=w.active; s.title="Операции"; s.append(["Дата","Ёмкость","Топливо","Изменение, л","Сотрудник","Комментарий"])
+ with db() as c:
+  for o in c.execute("SELECT o.*,t.name,t.fuel FROM ops o JOIN tanks t ON t.id=o.tank WHERE (o.stamp AT TIME ZONE %s)::date BETWEEN %s AND %s ORDER BY o.id",(str(tz),start,end)):
+   s.append([o["stamp"].astimezone(tz).replace(tzinfo=None),o["name"],o["fuel"],o["delta"]/1000,o["person"],o["comment"]])
+   for cell in s[s.max_row]:
+    if isinstance(cell.value,str): cell.data_type="s"
+ f=io.BytesIO(); w.save(f); f.seek(0)
+ return send_file(f,download_name="fuel.xlsx",as_attachment=True)
+def daily():
+ while True:
+  try:
+   now=datetime.now(tz)
+   if now.hour>=21:
+    with db() as c:
+     day=now.date()
+     if c.execute("INSERT INTO reports VALUES (%s) ON CONFLICT DO NOTHING RETURNING day",(day,)).fetchone():
+      rows=report(c,day)
+      msg="Отчёт "+str(day)+"\n"+"\n".join(f"{r['name']}: приход {r['inc']/1000} л, расход {r['out']/1000} л, остаток {r['end']/1000} л" for r in rows)
+      requests.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"]+"/sendMessage",json={"chat_id":admin(),"text":msg[:4096]},timeout=15).raise_for_status()
+  except Exception: app.logger.warning("Daily report failed")
+  time.sleep(60)
+if __name__=="__main__":
+ setup()
+ threading.Thread(target=daily,daemon=True).start()
+ app.run(host="0.0.0.0",port=int(os.getenv("PORT","8080")),threaded=True)
