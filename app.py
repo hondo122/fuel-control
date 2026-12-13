@@ -112,6 +112,7 @@ def excel():
  start=request.args.get("start") or "0001-01-01"; end=request.args.get("end") or "9999-12-31"
  if end=="9999": end="9999-12-31"
  start=datetime.fromisoformat(start).date(); end=datetime.fromisoformat(end).date()
+ if start>end: raise ValueError("Начальная дата позже конечной")
  w=Workbook(); sheet=w.active; sheet.title="Операции"; sheet.append(["Дата","Ёмкость","Топливо","Изменение, л","Сотрудник","Комментарий"])
  with db() as c:
   for o in c.execute("SELECT o.*,t.name,t.fuel FROM ops o JOIN tanks t ON t.id=o.tank WHERE (o.stamp AT TIME ZONE %s)::date BETWEEN %s AND %s AND t.station=%s ORDER BY o.id",(str(tz),start,end,s)):
@@ -119,7 +120,14 @@ def excel():
    for cell in sheet[sheet.max_row]:
     if isinstance(cell.value,str): cell.data_type="s"
  f=io.BytesIO(); w.save(f); f.seek(0)
- return send_file(f,download_name="fuel.xlsx",as_attachment=True)
+ if request.args.get("delivery")=="telegram":
+  filename=f"fuel_{s}_{start}_{end}.xlsx"
+  try:
+   response=requests.post("https://api.telegram.org/bot"+os.environ["BOT_TOKEN"].strip()+"/sendDocument",data={"chat_id":uid,"caption":f"Отчёт АЗС {STATIONS[s]}: {start:%d.%m.%Y} — {end:%d.%m.%Y}"},files={"document":(filename,f,"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},timeout=30)
+   if not response.ok or not response.json().get("ok"): raise ValueError("Не удалось отправить отчёт. Откройте чат бота и нажмите /start.")
+  except requests.RequestException: raise ValueError("Telegram недоступен. Повторите попытку.")
+  return jsonify(ok=True)
+ return send_file(f,download_name="fuel.xlsx",as_attachment=True,mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 def daily():
  while True:
   try:
