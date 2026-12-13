@@ -19,6 +19,7 @@ def setup():
   c.execute("CREATE TABLE IF NOT EXISTS reports(day date PRIMARY KEY)")
   c.execute("ALTER TABLE tanks ADD COLUMN IF NOT EXISTS station text NOT NULL DEFAULT 'simferopol'")
   c.execute("CREATE TABLE IF NOT EXISTS station_users(uid bigint,station text,PRIMARY KEY(uid,station))")
+  c.execute("CREATE TABLE IF NOT EXISTS station_prices(station text PRIMARY KEY, price numeric(12,2) NOT NULL)")
 STATIONS={"simferopol":"Симферополь","belogorsk":"Белогорск"}
 def station():
  s=request.args.get("station","simferopol")
@@ -74,7 +75,18 @@ def state():
   tanks=c.execute("SELECT * FROM tanks WHERE station=%s ORDER BY id",(s,)).fetchall()
   ops=c.execute("SELECT o.*,t.name FROM ops o JOIN tanks t ON t.id=o.tank WHERE t.station=%s ORDER BY o.id DESC LIMIT 200",(s,)).fetchall()
   for o in ops: o["stamp"]=o["stamp"].astimezone(tz).isoformat()
-  return jsonify(tanks=tanks,ops=ops,report=report(c,datetime.now(tz).date(),s),admin=uid==admin(),station=s,stations={k:STATIONS[k] for k in allowed})
+  price=c.execute("SELECT price FROM station_prices WHERE station=%s",(s,)).fetchone()
+  return jsonify(price=float(price["price"]) if price else 140,tanks=tanks,ops=ops,report=report(c,datetime.now(tz).date(),s),admin=uid==admin(),station=s,stations={k:STATIONS[k] for k in allowed})
+@app.post("/api/price")
+def set_price():
+ uid,_=auth()
+ if uid!=admin(): raise PermissionError("Только администратор")
+ try:
+  p=Decimal(str(request.json["price"]))
+  if not p.is_finite() or not 0<p<=100000 or p!=p.quantize(Decimal("0.01")): raise ValueError()
+ except Exception: raise ValueError("Введите корректную цену")
+ with db() as c: c.execute("INSERT INTO station_prices(station,price) VALUES (%s,%s) ON CONFLICT(station) DO UPDATE SET price=EXCLUDED.price",(station(),p))
+ return jsonify(ok=True)
 @app.post("/api/tanks")
 def tanks():
  uid,_=auth()
