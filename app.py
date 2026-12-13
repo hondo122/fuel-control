@@ -30,10 +30,13 @@ def access(uid):
 def auth():
  p=dict(parse_qsl(request.headers.get("X-Telegram-Init",""),keep_blank_values=True))
  sig=p.pop("hash","")
- key=hmac.digest(b"WebAppData",os.environ["BOT_TOKEN"].encode(),"sha256")
+ key=hmac.digest(b"WebAppData",os.environ["BOT_TOKEN"].strip().encode(),"sha256")
  expected=hmac.new(key,"\n".join(k+"="+v for k,v in sorted(p.items())).encode(),hashlib.sha256).hexdigest()
  if not sig: raise PermissionError("Telegram не передал данные авторизации. Запустите приложение через кнопку меню бота.")
- if not hmac.compare_digest(sig,expected): raise PermissionError("Подпись Telegram не совпадает. Проверьте BOT_TOKEN на сервере.")
+ if not hmac.compare_digest(sig,expected):
+  legacy={k:v for k,v in p.items() if k!="signature"}
+  alternative=hmac.new(key,"\n".join(k+"="+v for k,v in sorted(legacy.items())).encode(),hashlib.sha256).hexdigest()
+  if not hmac.compare_digest(sig,alternative): raise PermissionError("Подпись Telegram не совпадает. Проверьте BOT_TOKEN на сервере.")
  if not -60<=time.time()-int(p.get("auth_date","0"))<=86400: raise PermissionError("Срок авторизации Telegram истёк. Закройте приложение и запустите через меню бота.")
  u=json.loads(p["user"]); uid=int(u["id"])
  if not access(uid): raise PermissionError("Нет доступа. Ваш Telegram ID: "+str(uid))
