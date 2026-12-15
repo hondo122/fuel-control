@@ -117,6 +117,27 @@ def ops():
   c.execute("UPDATE tanks SET amount=amount+%s WHERE id=%s",(delta,t["id"]))
   c.execute("INSERT INTO ops(tank,delta,person,comment) VALUES (%s,%s,%s,%s)",(t["id"],delta,person,str(j.get("comment",""))[:2000]))
  return jsonify(ok=True)
+@app.post("/api/ops/correct")
+def correct_op():
+ uid,person=auth(); s=station()
+ if uid!=admin(): raise PermissionError("Только администратор")
+ j=request.json; oid=int(j["id"])
+ with db() as c:
+  t=c.execute("SELECT t.* FROM tanks t JOIN ops o ON o.tank=t.id WHERE o.id=%s AND t.station=%s FOR UPDATE OF t",(oid,s)).fetchone()
+  if not t: raise ValueError("Операция не найдена")
+  o=c.execute("SELECT * FROM ops WHERE id=%s FOR UPDATE",(oid,)).fetchone()
+  if not o: raise ValueError("Операция уже удалена")
+  if str(o["delta"])!=str(j.get("old_delta")) or o["comment"]!=j.get("old_comment"): raise ValueError("Операция изменилась. Обновите историю.")
+  deleting=j.get("delete") is True
+  n=0 if deleting else qty(j["qty"])
+  if not deleting and not n: raise ValueError("Введите количество больше нуля")
+  delta=n*(1 if o["delta"]>0 else -1)
+  change=delta-o["delta"]
+  if not 0<=t["amount"]+change<=t["cap"]: raise ValueError("После исправления остаток выйдет за пределы ёмкости")
+  c.execute("UPDATE tanks SET amount=amount+%s WHERE id=%s",(change,t["id"]))
+  if deleting: c.execute("DELETE FROM ops WHERE id=%s",(oid,))
+  else: c.execute("UPDATE ops SET delta=%s,comment=%s WHERE id=%s",(delta,str(j.get("comment",""))[:2000],oid))
+ return jsonify(ok=True)
 @app.get("/api/excel")
 def excel():
  uid,_=auth(); s=station()
